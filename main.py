@@ -570,8 +570,8 @@ def extract_plane_positions(scene: Scene, use_all_planes: bool = True) -> np.nda
     ps = []
     if use_all_planes:
         for p in scene.planes:
-            if p.alive(scene.t):
-                ps.append([float(p.pos[0]), float(p.pos[1])])
+            ps.append([float(p.pos[0]), float(p.pos[1])])
+            # if p.alive(scene.t):
     else:
         for (t, with_note, idx) in scene.collisions:
             if with_note:
@@ -634,13 +634,13 @@ def score_combo_and_grads(scene: Scene,
                           target_deg: float,
                           eps_norm: float,
                           lambda_dist: float,
-                          use_all_collisions: bool) -> tuple[float, np.ndarray, np.ndarray]:
+                          use_all_collisions: bool) -> tuple[float, np.ndarray, np.ndarray,float,float]:
     thetas = extract_thetas(scene, use_all_collisions)
     S_theta, g_theta = score_and_grad_theta(thetas, target_deg=target_deg)
     P = extract_plane_positions(scene, use_all_planes=True)
-    phi, g_pos = distance_penalty_and_grad(P, eps_dist=eps_norm, smooth_abs=False)
+    phi, g_pos = distance_penalty_and_grad(P, eps_dist=eps_norm, smooth_abs=True)
     S_total = S_theta - lambda_dist * (eps_norm * phi)
-    return float(S_total), g_theta, g_pos
+    return float(S_total), g_theta, g_pos, S_theta, phi
 
 def build_schedule(notes, angles, ttls):
     return [(t, angles[i], ttls[i]) for i,(t,_,_,_) in enumerate(notes)]
@@ -650,12 +650,12 @@ def optimize_angles_vjp(cfg: Config,
                         sim_time: float,
                         init_angles: np.ndarray,
                         ttl_fixed: np.ndarray,
-                        v0_fixed: float):
+                        v0_fixed: float,postfix:str):
     """
     SPSA-like VJP estimator with Adam, combining angle-target term and spacing penalty.
     """
 
-    ckptFile = cfg.paths.work_dir+"/checkpoint.pkl"
+    ckptFile = cfg.paths.work_dir+"/checkpoint_"+postfix+".pkl"
     if os.path.exists(ckptFile):
         with open(ckptFile, "rb") as f:
             data = pickle.load(f)
@@ -683,7 +683,7 @@ def optimize_angles_vjp(cfg: Config,
         return scene
 
     scene0 = run_with_angles(ang)
-    S0, g_theta0, g_pos0 = score_combo_and_grads(
+    S0, g_theta0, g_pos0, S_theta0, phi0 = score_combo_and_grads(
         scene0, target_deg=opt.target_deg,
         eps_norm=opt.eps_norm, lambda_dist=opt.lambda_dist,
         use_all_collisions=opt.use_all_collisions
@@ -696,8 +696,10 @@ def optimize_angles_vjp(cfg: Config,
     no_improve = 0
     c = opt.c
     saveat=0
+    
 
     for k in range(start0,opt.iters):
+        lam = opt.lambda_dist * min(1.0, (k+1)/50.0)
         delta = rng.choice([-1.0, 1.0], size=N)
         ang_p = np.clip(ang + c * delta, *opt.ang_bounds)
         ang_m = np.clip(ang - c * delta, *opt.ang_bounds)
@@ -743,9 +745,9 @@ def optimize_angles_vjp(cfg: Config,
         ang_new = np.clip(ang + step, *opt.ang_bounds)
 
         scene_new = run_with_angles(ang_new)
-        S_new, g_theta_new, g_pos_new = score_combo_and_grads(
+        S_new, g_theta_new, g_pos_new, S_theta_new, phi_new = score_combo_and_grads(
             scene_new, target_deg=opt.target_deg,
-            eps_norm=opt.eps_norm, lambda_dist=opt.lambda_dist,
+            eps_norm=opt.eps_norm, lambda_dist=lam,
             use_all_collisions=opt.use_all_collisions
         )
 
@@ -766,11 +768,24 @@ def optimize_angles_vjp(cfg: Config,
             no_improve += 1
 
         if no_improve >= opt.patience:
-            print(f"[VJP-Adam] early stop by patience at iter={k}, best={best_score:.6f}")
-            break
+            ang = best_ang + rng.normal(0, 3.0, size=N)   # 3 的局部抖动
+            ang = np.clip(ang, *opt.ang_bounds)
+            # 重置优化器状态与探索半径
+            m[:] = 0; v[:] = 0; t_adam = 0
+            c = c0
+            no_improve = 0
+            print(f"[VJP-Adam] restart around best at iter={k}, score={best_score:.3f}")
+            continue
 
-        c *= opt.c_decay
-        print(f"[Iter {k+1}/{opt.iters}] score: {S_new:.3f}, best: {best_score:.3f}")
+        # if no_improve >= opt.patience:
+        #     print(f"[VJP-Adam] early stop by patience at iter={k}, best={best_score:.6f}")
+        #     break
+
+        c0 = opt.c
+        gamma = 0.101
+        c = c0 / ((k+1)**gamma)
+
+        print(f"[Iter {k+1}/{opt.iters}] score: {S_new:.3f}, best: {best_score:.3f}, S_theta_new: {S_theta_new:.3f}, phi_new: {phi_new:.3f}")
 
     with open(ckptFile, "wb") as f:
         pickle.dump({"angle": best_ang, "start0": opt.iters-1}, f)
@@ -1099,17 +1114,30 @@ def main():
                             [mp["min_angle"], mp["max_angle"]]).tolist()
     init_ttls = [cfg.init_guess.init_ttl] * N
 
-    # 5) Optimize angles
-    best = optimize_angles_vjp(
-        cfg,
-        notes=notes,
-        sim_time=total_time+2.0,
-        init_angles=init_angles,
-        ttl_fixed=np.array(init_ttls, dtype=float),
-        v0_fixed=init_v0,
-    )
+    # 5) optimize angles
+    best = None
+    for i in range(3):
+        init_angles  = np.array(init_angles)
+        init_angles += np.random.randint(-5,5,size=init_angles.shape)
+        init_angles /= (np.max(init_angles)-mp["min_angle"])
+        init_angles *= (mp["max_angle"]-mp["min_angle"])
+        x = optimize_angles_vjp(
+            cfg,
+            notes=notes,
+            sim_time=total_time+2.0,
+            init_angles=init_angles,
+            ttl_fixed=np.array(init_ttls, dtype=float),
+            v0_fixed=init_v0,
+            postfix=str(i)
+        )
+        if best is None:
+            best = x
+        elif best["score"] < x["score"]:
+            best = x
+            print(f"[best] updated to {best['score']}")
+        
 
-    print("[Best]", "score": best["score"])
+    print(f'[Best] score: {best["score"]}')
 
     # 6) Re-simulate and render
     scene = Scene(v0=best["v0"], physics=cfg.physics, numeric=cfg.numeric, max_time=total_time+2.0)
