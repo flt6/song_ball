@@ -1,0 +1,75 @@
+paths:
+  audio_in: ./tmp.mp3
+  some_root: E:/BaiduNetdiskDownload/some
+  some_ckpt: E:/BaiduNetdiskDownload/some/dpcda/0918_continuous128_clean_3spk/model_ckpt_steps_104000_simplified.ckpt
+
+physics:
+  plane_half_len: 0.05
+  dt: 0.0041666667
+  camera_smooth_tau: 0.5
+  follow_window: [2.0, 2.0]
+
+demucs:
+  enabled: true
+  python_path: demucs\Scripts\python
+  two_stems: vocals
+  extra_args: []
+
+some:
+  use_vocals_track: true
+  infer_args: []
+
+init_guess:
+  limit_N: 200
+  init_v0: 1.0
+  init_ttl: 3.0
+  pitch_to_angle:
+    min_pitch: 40
+    max_pitch: 80
+    min_angle: -45
+    max_angle: 45
+
+optimize:
+  iters: 200
+  c: 0.6
+  c_decay: 0.99
+  lr: 0.2
+  betas: [0.9, 0.999]
+  adam_eps: 1e-8
+  weight_decay: 1e-4
+  patience: 25
+  min_delta: 1e-4
+  grad_tol: 1e-6
+  ang_bounds: [-80, 80]
+  use_all_collisions: true
+  seed: 432
+  lambda_dist: 0.4
+  eps_norm: 1e-3
+  target_deg: 45
+
+render:
+  fps: 35
+  size: [900, 900]
+  world_bounds: [-10, 10, -10, 10]
+  follow: true
+  trail_seconds: 2.0
+  record: true
+  tmp_dir: frames
+  plane_width: 5
+  play_audio: true
+  ball_radius_px: 6
+  alpha_alive: 90
+  alpha_dead: 10
+  fade_min_factor: 0.3
+  path_color: [80, 160, 255]
+  plane_color: [200, 200, 255]
+  plane_glow_color: [180, 180, 255]
+  # hud_color: [220, 220, 230]
+  bg:
+    mode: grid
+    grid_step: 0.5
+    major_every: 1
+    minor_px: 1
+    major_px: 2
+    color_minor: [28, 32, 44]
+    color_major: [44, 54, 72]
