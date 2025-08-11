@@ -620,27 +620,26 @@ def distance_penalty_and_grad(P: np.ndarray,
     phi = phi_sum / K
     return float(phi), G
 
-def score_and_grad_theta(thetas: np.ndarray, target_deg: float) -> Tuple[float, np.ndarray]:
+def score_theta(thetas: np.ndarray, target_deg: float) -> float:
     if thetas.size == 0:
-        return 0.0, np.zeros(0, dtype=float)
+        return 0.0
     n = float(len(thetas))
     T = float(target_deg)
     mse_norm = np.mean(((thetas - T) / T) ** 2)
     score = 1.0 - float(np.clip(mse_norm, 0.0, 1.0))
-    grad = -(2.0 / (n * (T**2))) * (thetas - T)
-    return score, grad
+    return score
 
 def score_combo_and_grads(scene: Scene,
                           target_deg: float,
                           eps_norm: float,
                           lambda_dist: float,
-                          use_all_collisions: bool) -> tuple[float, np.ndarray, np.ndarray,float,float]:
+                          use_all_collisions: bool) -> tuple[float, float, float]:
     thetas = extract_thetas(scene, use_all_collisions)
-    S_theta, g_theta = score_and_grad_theta(thetas, target_deg=target_deg)
+    S_theta = score_theta(thetas, target_deg=target_deg)
     P = extract_plane_positions(scene, use_all_planes=True)
     phi, g_pos = distance_penalty_and_grad(P, eps_dist=eps_norm, smooth_abs=True)
-    S_total = S_theta - lambda_dist * (eps_norm * phi)
-    return float(S_total), g_theta, g_pos, S_theta, phi
+    S_total = S_theta - lambda_dist * (phi)
+    return float(S_total), S_theta, phi
 
 def build_schedule(notes, angles, ttls):
     return [(t, angles[i], ttls[i]) for i,(t,_,_,_) in enumerate(notes)]
@@ -666,10 +665,20 @@ def optimize_angles_vjp(cfg: Config,
         start0 = 0
 
     opt = cfg.optimize
+    pos_tol         = float(getattr(opt, "hess_pos_tol", 1e-4))   # 认为正定的阈值
+    neg_tol         = float(getattr(opt, "hess_neg_tol", 1e-4))   # 认为存在负曲率的阈值
+    hess_M          = int(getattr(opt, "hess_M", 3))              # 2SPSA 外层次数
+    hess_R          = int(getattr(opt, "hess_R", 2))              # 一阶 SPSA 平均次数
+    hess_c1         = float(getattr(opt, "hess_c1", max(1e-3, 0.5*opt.c)))  # 内层扰动
+    hess_c2         = float(getattr(opt, "hess_c2", max(2e-3, 1.0*opt.c)))  # 外层扰动
+    newton_mu       = float(getattr(opt, "newton_mu", 1e-2))      # 阻尼 (LM)
+    newton_max_step = float(getattr(opt, "newton_max_step", 5.0)) # 牛顿步最大范数（度）
+    escape_alpha    = float(getattr(opt, "escape_alpha", 2.0))    # 逃逸步步长（度）
     rng = np.random.default_rng(opt.seed)
     ang = np.clip(np.array(init_angles, dtype=float), *opt.ang_bounds)
     N = len(ang)
     lr_vec = (np.ones(N) * float(opt.lr))
+    c0 = float(opt.c)
 
     b1, b2 = opt.betas
     m = np.zeros(N, dtype=float)
@@ -681,25 +690,52 @@ def optimize_angles_vjp(cfg: Config,
         schedule = build_schedule(notes[:len(angles_deg)], angles_deg, ttl_fixed)
         scene.run(schedule)
         return scene
+    
+    # 用于 Hessian 的纯函数接口：给角度 -> 得分
+    def score_at(angles_deg: np.ndarray) -> float:
+        scene = run_with_angles(angles_deg)
+        return total_score(scene, opt.lambda_dist)
 
-    scene0 = run_with_angles(ang)
-    S0, g_theta0, g_pos0, S_theta0, phi0 = score_combo_and_grads(
-        scene0, target_deg=opt.target_deg,
-        eps_norm=opt.eps_norm, lambda_dist=opt.lambda_dist,
-        use_all_collisions=opt.use_all_collisions
-    )
-    thetas0 = extract_thetas(scene0, opt.use_all_collisions)
-    P0 = extract_plane_positions(scene0, True)
+    # 数值 Hessian（中心差分），会在角度边界内裁剪
+    def grad_spsa(f, x, c, R):
+        """一阶 SPSA 梯度估计，平均 R 次降噪。"""
+        x = np.asarray(x, dtype=float)
+        g = np.zeros_like(x)
+        for _ in range(R):
+            Delta = rng.choice([-1.0, 1.0], size=x.shape)
+            xp = np.clip(x + c*Delta, *opt.ang_bounds)
+            xm = np.clip(x - c*Delta, *opt.ang_bounds)
+            fp = f(xp); fm = f(xm)
+            g += ((fp - fm) / (2.0*c)) * (1.0 / Delta)  # Δ^{-1} = Δ (因±1)
+        return g / R
+
+    def hessian_2spsa(f, x, c1, c2, M, R):
+        """2SPSA 粗略 Hessian：外层 M 次；内层一阶 SPSA 平均 R 次。"""
+        x = np.asarray(x, dtype=float)
+        Nloc = x.size
+        H = np.zeros((Nloc, Nloc), dtype=float)
+        for _ in range(M):
+            Delta = rng.choice([-1.0, 1.0], size=Nloc)
+            x_plus  = np.clip(x + c2*Delta, *opt.ang_bounds)
+            x_minus = np.clip(x - c2*Delta, *opt.ang_bounds)
+            g_plus  = grad_spsa(f, x_plus,  c1, R)
+            g_minus = grad_spsa(f, x_minus, c1, R)
+            q = (g_plus - g_minus) / (2.0 * c2)   # 近似 H Δ
+            H_sample = 0.5 * (np.outer(q, Delta) + np.outer(Delta, q))  # 对称化
+            H += H_sample
+        return H / M
 
     best_ang = ang.copy()
-    best_score = S0
+    best_score = -np.inf
     no_improve = 0
     c = opt.c
     saveat=0
     
+    recent = []
+    err_at = []
 
     for k in range(start0,opt.iters):
-        lam = opt.lambda_dist * min(1.0, (k+1)/50.0)
+        lam = opt.lambda_dist
         delta = rng.choice([-1.0, 1.0], size=N)
         ang_p = np.clip(ang + c * delta, *opt.ang_bounds)
         ang_m = np.clip(ang - c * delta, *opt.ang_bounds)
@@ -707,26 +743,19 @@ def optimize_angles_vjp(cfg: Config,
         scene_p = run_with_angles(ang_p)
         scene_m = run_with_angles(ang_m)
 
-        thetas_p = extract_thetas(scene_p, opt.use_all_collisions)
-        thetas_m = extract_thetas(scene_m, opt.use_all_collisions)
-        Pp = extract_plane_positions(scene_p, True)
-        Pm = extract_plane_positions(scene_m, True)
+        def total_score(scene, lam):
+            S_tot, _, _ = score_combo_and_grads(
+                scene, target_deg=opt.target_deg,
+                eps_norm=opt.eps_norm, lambda_dist=lam,
+                use_all_collisions=opt.use_all_collisions
+            )
+            return S_tot
 
-        L = min(len(thetas0), len(thetas_p), len(thetas_m))
-        M = min(len(P0), len(Pp), len(Pm))
-        if L == 0 or M == 0:
-            print("[VJP-Adam] Early stop: insufficient collisions")
-            break
+        S_p = total_score(scene_p, lam)
+        S_m = total_score(scene_m, lam)
 
-        dtheta = thetas_p[:L] - thetas_m[:L]
-        dP = (Pp[:M] - Pm[:M]).reshape(-1)
+        g_est = (S_p - S_m) / (2.0 * c) * delta
 
-        gt = g_theta0[:L]
-        gp = (-opt.lambda_dist * opt.eps_norm) * g_pos0[:M].reshape(-1)
-
-        s_theta = float(np.dot(gt, dtheta))
-        s_pos   = float(np.dot(gp, dP))
-        g_est = (s_theta + s_pos) / (2.0 * c) * delta
 
         if opt.weight_decay > 0:
             g_est = g_est - opt.weight_decay * ang
@@ -745,15 +774,86 @@ def optimize_angles_vjp(cfg: Config,
         ang_new = np.clip(ang + step, *opt.ang_bounds)
 
         scene_new = run_with_angles(ang_new)
-        S_new, g_theta_new, g_pos_new, S_theta_new, phi_new = score_combo_and_grads(
+        S_new, theta_new, phi_new = score_combo_and_grads(
             scene_new, target_deg=opt.target_deg,
             eps_norm=opt.eps_norm, lambda_dist=lam,
             use_all_collisions=opt.use_all_collisions
         )
 
-        ang, S0, g_theta0, g_pos0 = ang_new, S_new, g_theta_new, g_pos_new
-        thetas0 = extract_thetas(scene_new, opt.use_all_collisions)
-        P0 = extract_plane_positions(scene_new, True)
+        ang = ang_new
+        
+        gnorm = float(np.linalg.norm(g_est))
+
+        if gnorm < 0.1 or abs(S_new - best_score)/abs(best_score) >= 1:
+            if abs(S_new - best_score)/abs(best_score) >= 1:
+                err_at.append(k)
+                tmp = np.array(err_at)
+                if tmp.size >= 5 and np.all(tmp[:5]>k-10):
+                    print(f"[VJP-Adam] Too many hessian, try restart.")
+                    no_improve = opt.patience + 1
+                    recent = [-np.inf]
+            recent = []
+            H = hessian_2spsa(score_at, best_ang, c1=hess_c1, c2=hess_c2, M=hess_M, R=hess_R)
+            Hs = 0.5*(H + H.T)  # 数值对称化更稳
+            # 2) 光谱分析
+            eigvals, eigvecs = np.linalg.eigh(Hs)
+            ev_min, ev_max = float(eigvals.min()), float(eigvals.max())
+            print(f"[VJP-Adam][2SPSA] eigs: min={ev_min:.3e}, max={ev_max:.3e}")
+
+            # 工具：评估并尝试接受候选点
+            def try_accept(x_candidate, S_current):
+                x_candidate = np.clip(x_candidate, *opt.ang_bounds)
+                scene_cand = run_with_angles(x_candidate)
+                S_cand = total_score(scene_cand, opt.lambda_dist)
+                accept = (S_cand > S_current + opt.min_delta)
+                return accept, S_cand, x_candidate
+
+            did_second_order = False
+
+            # 3) 正定 -> 阻尼牛顿步
+            if ev_min > pos_tol:
+                H_reg = Hs + newton_mu*np.eye(N)
+                try:
+                    p = -np.linalg.solve(H_reg, g_est)  # 牛顿方向
+                except np.linalg.LinAlgError:
+                    # 退化时再加大阻尼
+                    H_reg = Hs + (10.0*newton_mu)*np.eye(N)
+                    p = -np.linalg.solve(H_reg, g_est)
+
+                # 步长裁剪，避免跨越太大
+                p_norm = float(np.linalg.norm(p))
+                if p_norm > newton_max_step:
+                    p = p * (newton_max_step / p_norm)
+
+                ang_try = ang + p
+                ok, S_try, x_try = try_accept(ang_try, S_new)
+                if ok:
+                    ang = x_try
+                    S_new = S_try
+                    print(f"[VJP-Adam] +Damped-Newton accepted: Δ={np.linalg.norm(p):.3f}, S={S_new:.3f}")
+                    did_second_order = True
+                else:
+                    print("[VJP-Adam] Damped-Newton rejected (no improvement).")
+
+            # 4) 负曲率 -> 逃逸步（只在没走成牛顿或牛顿未提升时尝试）
+            if (ev_min < -neg_tol) and (not did_second_order):
+                vmin = eigvecs[:, 0]  # 最小特征值方向
+                # 两侧各试一步，取更优
+                cand1 = ang + escape_alpha * vmin
+                cand2 = ang - escape_alpha * vmin
+                ok1, S1, x1 = try_accept(cand1, S_new)
+                ok2, S2, x2 = try_accept(cand2, S_new)
+
+                if ok1 or ok2:
+                    if ok1 and (not ok2 or S1 >= S2):
+                        ang, S_new = x1, S1
+                        print(f"[VJP-Adam] +Escape ( +v_min ) accepted: S={S_new:.3f}")
+                    else:
+                        ang, S_new = x2, S2
+                        print(f"[VJP-Adam] +Escape ( -v_min ) accepted: S={S_new:.3f}")
+                else:
+                    print("[VJP-Adam] Escape step rejected (no improvement).")
+
 
         if S_new > best_score + opt.min_delta:
             best_score = S_new
@@ -767,13 +867,19 @@ def optimize_angles_vjp(cfg: Config,
         else:
             no_improve += 1
 
-        if no_improve >= opt.patience:
-            ang = best_ang + rng.normal(0, 3.0, size=N)   # 3 的局部抖动
+        recent.append(S_new)
+        while len(recent)>15:
+            recent.pop(0)
+        tmp = np.array(recent)
+        if np.average(tmp[1:]-tmp[:1])<0 and no_improve >= opt.patience and abs(S_new-best_score)/abs(best_score) > 0.5:
+        # if no_improve >= opt.patience:
+            ang = best_ang + rng.normal(0, 2.0, size=N)   # 2 的局部抖动
             ang = np.clip(ang, *opt.ang_bounds)
             # 重置优化器状态与探索半径
             m[:] = 0; v[:] = 0; t_adam = 0
             c = c0
             no_improve = 0
+            recent = []
             print(f"[VJP-Adam] restart around best at iter={k}, score={best_score:.3f}")
             continue
 
@@ -785,10 +891,12 @@ def optimize_angles_vjp(cfg: Config,
         gamma = 0.101
         c = c0 / ((k+1)**gamma)
 
-        print(f"[Iter {k+1}/{opt.iters}] score: {S_new:.3f}, best: {best_score:.3f}, S_theta_new: {S_theta_new:.3f}, phi_new: {phi_new:.3f}")
+       
+        print(f"[Iter {k+1}] S_new={S_new:.3f} the={theta_new:.3f} phi={phi_new:.3f} |g|={np.linalg.norm(g_est):.3f} best={best_score:.3f}")
 
     with open(ckptFile, "wb") as f:
-        pickle.dump({"angle": best_ang, "start0": opt.iters-1}, f)
+        print("dumped")
+        pickle.dump({"angle": best_ang, "start0": opt.iters}, f)
     return {"score": float(best_score), "v0": float(v0_fixed), "ang": best_ang, "ttl": ttl_fixed}
 
 
@@ -1113,14 +1221,16 @@ def main():
                             [mp["min_pitch"], mp["max_pitch"]],
                             [mp["min_angle"], mp["max_angle"]]).tolist()
     init_ttls = [cfg.init_guess.init_ttl] * N
+    init_angles  = np.array(init_angles)
+    np.random.seed(cfg.optimize.seed)
+    init_angles += np.random.randint(-5,5,size=init_angles.shape)
+    init_angles /= (np.max(init_angles)-np.min(init_angles))
+    init_angles *= (mp["max_angle"]-mp["min_angle"])
 
     # 5) optimize angles
     best = None
-    for i in range(3):
-        init_angles  = np.array(init_angles)
-        init_angles += np.random.randint(-5,5,size=init_angles.shape)
-        init_angles /= (np.max(init_angles)-mp["min_angle"])
-        init_angles *= (mp["max_angle"]-mp["min_angle"])
+    for i in range(1):
+        
         x = optimize_angles_vjp(
             cfg,
             notes=notes,
